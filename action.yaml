@@ -1,5 +1,5 @@
 name: GitHub Total Languages Stats
-description: Aggregate languages across all owned public & private repositories into SVG cards and a README table.
+description: Aggregate languages (and optional anonymized repository traffic) across repositories into SVG cards and a README table.
 author: Justin27tw
 
 branding:
@@ -8,10 +8,10 @@ branding:
 
 inputs:
   gh_token:
-    description: "Personal Access Token (Fine-grained recommended) for reading public and private repositories."
+    description: "Personal Access Token (Fine-grained recommended) for reading repositories and languages."
     required: true
   include_private:
-    description: "Include private repositories in the aggregated total."
+    description: "Include private repositories in the aggregated language total."
     required: false
     default: "true"
   include_forks:
@@ -54,6 +54,26 @@ inputs:
     description: "Output directory for generated light/dark SVG cards."
     required: false
     default: "assets"
+  enable_traffic:
+    description: "Aggregate anonymized repository traffic (views and optional clones). Requires Administration: Read-only."
+    required: false
+    default: "false"
+  traffic_token:
+    description: "Optional separate token with Administration: Read-only for traffic endpoints. Falls back to gh_token if empty."
+    required: false
+    default: ""
+  traffic_include_private:
+    description: "Include private repository traffic counts in the public aggregated total."
+    required: false
+    default: "false"
+  traffic_show_clones:
+    description: "Display Git clone counts alongside views when enable_traffic is true."
+    required: false
+    default: "true"
+  traffic_history_path:
+    description: "Path for anonymized daily traffic totals JSON (defaults to <assets_dir>/traffic-history.json)."
+    required: false
+    default: ""
 
 runs:
   using: "composite"
@@ -78,4 +98,9 @@ runs:
         TOP_LIMIT: ${{ inputs.top_limit }}
         README_PATH: ${{ inputs.readme_path }}
         ASSETS_DIR: ${{ inputs.assets_dir }}
+        ENABLE_TRAFFIC: ${{ inputs.enable_traffic }}
+        TRAFFIC_TOKEN: ${{ inputs.traffic_token }}
+        TRAFFIC_INCLUDE_PRIVATE: ${{ inputs.traffic_include_private }}
+        TRAFFIC_SHOW_CLONES: ${{ inputs.traffic_show_clones }}
+        TRAFFIC_HISTORY_PATH: ${{ inputs.traffic_history_path }}
       run: python "${{ github.action_path }}/scripts/update_lang_stats.py"

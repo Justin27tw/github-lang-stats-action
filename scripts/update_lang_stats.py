@@ -4,6 +4,7 @@ import math
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
@@ -21,6 +22,12 @@ EXCLUDE_REPOS = {
     r.strip().lower() for r in os.environ.get("EXCLUDE_REPOS", "").split(",") if r.strip()
 }
 
+ENABLE_TRAFFIC = os.environ.get("ENABLE_TRAFFIC", "false").lower() == "true"
+TRAFFIC_TOKEN = os.environ.get("TRAFFIC_TOKEN", "").strip() or TOKEN
+TRAFFIC_INCLUDE_PRIVATE = os.environ.get("TRAFFIC_INCLUDE_PRIVATE", "false").lower() == "true"
+TRAFFIC_SHOW_CLONES = os.environ.get("TRAFFIC_SHOW_CLONES", "true").lower() == "true"
+TRAFFIC_HISTORY_RAW = os.environ.get("TRAFFIC_HISTORY_PATH", "").strip()
+
 try:
     TOP_LIMIT = max(1, min(int(os.environ.get("TOP_LIMIT", "9")), 20))
 except ValueError:
@@ -37,6 +44,9 @@ ASSETS_RAW = os.environ.get("ASSETS_DIR", "assets").strip() or "assets"
 START_MARKER = "<!-- LANG_STATS:START -->"
 END_MARKER = "<!-- LANG_STATS:END -->"
 GRAPHQL_URL = "https://api.github.com/graphql"
+REST_BASE = "https://api.github.com"
+API_VERSION = "2026-03-10"
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 I18N = {
     "zh-TW": {
@@ -46,6 +56,17 @@ I18N = {
         "other": "其他 ({n})",
         "empty": "尚無可統計的語言資料",
         "updated": "最後更新：{ts} ({tz})",
+        "updated_with_traffic": "最後更新：{ts} ({tz})・流量自 {since} 起累積",
+        "traffic_v14": "近 14 天瀏覽",
+        "traffic_vtotal": "累積總瀏覽",
+        "traffic_c14": "近 14 天 Clone",
+        "traffic_ctotal": "累積 Clone",
+        "traffic_col_metric": "流量指標",
+        "traffic_col_14d": "近 14 天",
+        "traffic_col_total": "累積總計（自 {since} 起）",
+        "traffic_row_views": "瀏覽次數 (Views)",
+        "traffic_row_clones": "Git Clone 次數",
+        "traffic_note": "流量僅加總次數，不直接相加各儲存庫或每日不重複訪客數（避免重複計算）；GitHub API 僅保留最近 14 天，累積值係透過每日排程保存匿名加總紀錄計算。",
         "summary_with_count": "展開查看完整語言明細（共 {langs} 種語言／{repos} 個儲存庫）",
         "summary_no_count": "展開查看完整語言明細（共 {langs} 種語言）",
         "col_rank": "排名",
@@ -63,6 +84,17 @@ I18N = {
         "other": "Others ({n})",
         "empty": "No language data available yet",
         "updated": "Last updated: {ts} ({tz})",
+        "updated_with_traffic": "Updated: {ts} ({tz}) • Traffic since {since}",
+        "traffic_v14": "14d Views",
+        "traffic_vtotal": "Total Views",
+        "traffic_c14": "14d Clones",
+        "traffic_ctotal": "Total Clones",
+        "traffic_col_metric": "Traffic Metric",
+        "traffic_col_14d": "Last 14 Days",
+        "traffic_col_total": "Cumulative (since {since})",
+        "traffic_row_views": "Views",
+        "traffic_row_clones": "Git Clones",
+        "traffic_note": "Only total counts are aggregated; unique visitors are intentionally omitted to avoid double-counting across repos or days. Since GitHub retains only 14 days, totals accumulate via anonymized daily snapshots.",
         "summary_with_count": "View full language breakdown ({langs} languages / {repos} repositories)",
         "summary_no_count": "View full language breakdown ({langs} languages)",
         "col_rank": "Rank",
@@ -133,7 +165,11 @@ def format_tz_label(offset: float) -> str:
     return f"UTC{sign}{abs_val:g}"
 
 
-def fetch_viewer_repos(token: str) -> tuple[str, list[dict]]:
+def format_count(n: int) -> str:
+    return f"{max(0, int(n)):,}"
+
+
+def fetch_viewer_repos(token: str, include_private_repos: bool) -> tuple[str, list[dict]]:
     repos: list[dict] = []
     seen: set[str] = set()
     cursor = None
@@ -145,7 +181,7 @@ def fetch_viewer_repos(token: str) -> tuple[str, list[dict]]:
         else ["OWNER"]
     )
     is_fork_filter = None if INCLUDE_FORKS else False
-    privacy_filter = None if INCLUDE_PRIVATE else "PUBLIC"
+    privacy_filter = None if include_private_repos else "PUBLIC"
 
     while True:
         payload = {
@@ -163,7 +199,7 @@ def fetch_viewer_repos(token: str) -> tuple[str, list[dict]]:
             headers={
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
-                "User-Agent": "github-lang-stats-action/1.0",
+                "User-Agent": "github-lang-stats-action/1.1",
             },
             method="POST",
         )
@@ -171,9 +207,8 @@ def fetch_viewer_repos(token: str) -> tuple[str, list[dict]]:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 result = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            # 避免將敏感回應內容直接印出至公開 Actions 日誌
             raise RuntimeError(
-                f"GitHub API 請求失敗 (HTTP {e.code})，請確認 STATS_TOKEN 是否有效且未過期。"
+                f"GitHub API 請求失敗 (HTTP {e.code})，請確認 Token 是否有效且未過期。"
             ) from None
         except urllib.error.URLError as e:
             raise RuntimeError(f"網路連線失敗：{e.reason}") from None
@@ -181,7 +216,7 @@ def fetch_viewer_repos(token: str) -> tuple[str, list[dict]]:
         if result.get("errors"):
             err_types = sorted({str(err.get("type", "ERROR")) for err in result["errors"]})
             raise RuntimeError(
-                f"GraphQL 回傳錯誤 ({', '.join(err_types)})，請確認 Token 權限設定（Metadata Read-only 或 Contents Read-only）。"
+                f"GraphQL 回傳錯誤 ({', '.join(err_types)})，請確認 Token 權限設定。"
             )
 
         viewer = (result.get("data") or {}).get("viewer")
@@ -206,6 +241,260 @@ def fetch_viewer_repos(token: str) -> tuple[str, list[dict]]:
         cursor = page_info.get("endCursor")
 
     return viewer_login, repos
+
+
+def rest_get(path: str, token: str) -> tuple[int, object | None, dict[str, str]]:
+    req = urllib.request.Request(
+        f"{REST_BASE}{path}",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": API_VERSION,
+            "User-Agent": "github-lang-stats-action/1.1",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw.strip() else None), headers
+    except urllib.error.HTTPError as e:
+        headers = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+        return e.code, None, headers
+    except urllib.error.URLError:
+        return 0, None, {}
+
+
+def load_traffic_history(history_path: Path) -> dict:
+    if not history_path.exists():
+        return {}
+    try:
+        data = json.loads(history_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        print("::warning::既有的 traffic-history.json 無法解析，將重新建立紀錄。")
+        return {}
+
+
+def build_traffic_summary(history: dict) -> dict | None:
+    daily_views = history.get("daily_views")
+    daily_clones = history.get("daily_clones")
+    if not isinstance(daily_views, dict) and not isinstance(daily_clones, dict):
+        return None
+    dv = daily_views if isinstance(daily_views, dict) else {}
+    dc = daily_clones if isinstance(daily_clones, dict) else {}
+    total_views = sum(max(0, int(v)) for v in dv.values())
+    total_clones = sum(max(0, int(v)) for v in dc.values())
+    all_dates = sorted(set(dv.keys()) | set(dc.keys()))
+    since = str(history.get("tracking_since") or (all_dates[0] if all_dates else ""))
+    if not since:
+        return None
+    return {
+        "tracking_since": since,
+        "last_14d_views": max(0, int(history.get("last_14d_views") or 0)),
+        "total_views": total_views,
+        "last_14d_clones": max(0, int(history.get("last_14d_clones") or 0)),
+        "total_clones": total_clones,
+        "show_clones": TRAFFIC_SHOW_CLONES,
+    }
+
+
+def collect_traffic(
+    repos: list[dict],
+    traffic_token: str,
+    history_path: Path,
+    updated_at: str,
+) -> dict | None:
+    current_scope = (
+        f"priv={int(TRAFFIC_INCLUDE_PRIVATE)}|fork={int(INCLUDE_FORKS)}"
+        f"|arch={int(INCLUDE_ARCHIVED)}|collab={int(INCLUDE_COLLABORATOR)}"
+    )
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    raw_history = load_traffic_history(history_path)
+    scope_changed = bool(raw_history) and raw_history.get("scope") != current_scope
+    if scope_changed:
+        print("::warning::Traffic 統計範圍設定已變更，將以新範圍重新累計歷史紀錄。")
+        history: dict = {
+            "version": 1,
+            "scope": current_scope,
+            "tracking_since": today_utc,
+            "last_14d_views": 0,
+            "last_14d_clones": 0,
+            "daily_views": {},
+            "daily_clones": {},
+        }
+    else:
+        history = {
+            "version": 1,
+            "scope": current_scope,
+            "tracking_since": str(raw_history.get("tracking_since") or ""),
+            "last_14d_views": max(0, int(raw_history.get("last_14d_views") or 0)),
+            "last_14d_clones": max(0, int(raw_history.get("last_14d_clones") or 0)),
+            "daily_views": dict(raw_history.get("daily_views") or {}),
+            "daily_clones": dict(raw_history.get("daily_clones") or {}),
+        }
+
+    fallback = None if scope_changed else build_traffic_summary(raw_history)
+
+    eligible_repos: list[str] = []
+    for repo in repos:
+        if not TRAFFIC_INCLUDE_PRIVATE and repo.get("isPrivate"):
+            continue
+        if not INCLUDE_ARCHIVED and repo.get("isArchived"):
+            continue
+        short_name = (repo.get("name") or "").lower()
+        full_name_raw = str(repo.get("nameWithOwner") or "")
+        if not full_name_raw:
+            continue
+        if short_name in EXCLUDE_REPOS or full_name_raw.lower() in EXCLUDE_REPOS:
+            continue
+        eligible_repos.append(full_name_raw)
+
+    if not eligible_repos:
+        return fallback
+
+    run_daily_views: dict[str, int] = defaultdict(int)
+    run_daily_clones: dict[str, int] = defaultdict(int)
+    run_last_14d_views = 0
+    run_last_14d_clones = 0
+    ok_views = 0
+    ok_clones = 0
+    denied_count = 0
+    error_count = 0
+    clones_incomplete = False
+    aborted = False
+
+    for full_name in eligible_repos:
+        status_v, views_data, headers_v = rest_get(
+            f"/repos/{full_name}/traffic/views", traffic_token
+        )
+        if status_v == 401:
+            print("::warning::Traffic Token 驗證失敗 (HTTP 401)，已略過本次流量更新。")
+            aborted = True
+            break
+        if status_v == 429 or (status_v == 403 and headers_v.get("x-ratelimit-remaining") == "0"):
+            print("::warning::已觸發 GitHub REST API 速率限制，已略過本次流量更新以免覆蓋歷史資料。")
+            aborted = True
+            break
+        if status_v == 403:
+            denied_count += 1
+            clones_incomplete = True
+            time.sleep(0.05)
+            continue
+        if status_v == 200 and isinstance(views_data, dict):
+            ok_views += 1
+            run_last_14d_views += max(0, int(views_data.get("count") or 0))
+            for item in views_data.get("views") or []:
+                day = str(item.get("timestamp") or "")[:10]
+                if DATE_RE.match(day):
+                    cnt = max(0, int(item.get("count") or 0))
+                    if cnt > 0:
+                        run_daily_views[day] += cnt
+        elif status_v not in (204, 404):
+            error_count += 1
+            clones_incomplete = True
+
+        if TRAFFIC_SHOW_CLONES:
+            status_c, clones_data, headers_c = rest_get(
+                f"/repos/{full_name}/traffic/clones", traffic_token
+            )
+            if status_c == 401:
+                print("::warning::Traffic Token 驗證失敗 (HTTP 401)，已略過本次流量更新。")
+                aborted = True
+                break
+            if status_c == 429 or (status_c == 403 and headers_c.get("x-ratelimit-remaining") == "0"):
+                print("::warning::已觸發 GitHub REST API 速率限制，已略過本次流量更新以免覆蓋歷史資料。")
+                aborted = True
+                break
+            if status_c == 200 and isinstance(clones_data, dict):
+                ok_clones += 1
+                run_last_14d_clones += max(0, int(clones_data.get("count") or 0))
+                for item in clones_data.get("clones") or []:
+                    day = str(item.get("timestamp") or "")[:10]
+                    if DATE_RE.match(day):
+                        cnt = max(0, int(item.get("count") or 0))
+                        if cnt > 0:
+                            run_daily_clones[day] += cnt
+            elif status_c == 403:
+                clones_incomplete = True
+            elif status_c not in (204, 404):
+                clones_incomplete = True
+
+        time.sleep(0.05)
+
+    if aborted:
+        return fallback
+
+    if ok_views == 0 and denied_count > 0:
+        print(
+            "::warning::無法讀取任何儲存庫的 Traffic 資料（權限不足）。"
+            "請確認用於 Traffic 的 Fine-grained PAT 已開啟 Administration: Read-only 權限。"
+        )
+        return fallback
+
+    if ok_views == 0 and error_count > 0:
+        print("::warning::Traffic API 請求暫時失敗，已保留既有歷史資料。")
+        return fallback
+
+    daily_views: dict[str, int] = {
+        k: max(0, int(v)) for k, v in history["daily_views"].items() if DATE_RE.match(str(k))
+    }
+    daily_clones: dict[str, int] = {
+        k: max(0, int(v)) for k, v in history["daily_clones"].items() if DATE_RE.match(str(k))
+    }
+
+    for day, cnt in run_daily_views.items():
+        daily_views[day] = max(daily_views.get(day, 0), cnt)
+    if TRAFFIC_SHOW_CLONES and ok_clones > 0:
+        for day, cnt in run_daily_clones.items():
+            daily_clones[day] = max(daily_clones.get(day, 0), cnt)
+
+    daily_views = dict(sorted((k, v) for k, v in daily_views.items() if v > 0))
+    daily_clones = dict(sorted((k, v) for k, v in daily_clones.items() if v > 0))
+
+    all_dates = sorted(set(daily_views.keys()) | set(daily_clones.keys()))
+    tracking_since = all_dates[0] if all_dates else (history["tracking_since"] or today_utc)
+
+    views_complete = denied_count == 0 and error_count == 0
+    last_14d_views = (
+        run_last_14d_views
+        if views_complete
+        else max(history["last_14d_views"], run_last_14d_views)
+    )
+    if TRAFFIC_SHOW_CLONES and ok_clones > 0:
+        last_14d_clones = (
+            run_last_14d_clones
+            if (views_complete and not clones_incomplete)
+            else max(history["last_14d_clones"], run_last_14d_clones)
+        )
+    else:
+        last_14d_clones = history["last_14d_clones"]
+
+    new_history = {
+        "version": 1,
+        "scope": current_scope,
+        "tracking_since": tracking_since,
+        "updated_at": updated_at,
+        "last_14d_views": last_14d_views,
+        "last_14d_clones": last_14d_clones,
+        "daily_views": daily_views,
+        "daily_clones": daily_clones,
+    }
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    history_path.write_text(
+        json.dumps(new_history, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    if denied_count > 0 or error_count > 0:
+        print(
+            "::warning::部分儲存庫的 Traffic 資料因權限不足或連線錯誤而略過，"
+            "請確認 Token 權限設定（已避免覆蓋既有歷史數值）。"
+        )
+
+    return build_traffic_summary(new_history)
 
 
 def aggregate_languages(repos: list[dict]) -> tuple[list[dict], int, int]:
@@ -280,14 +569,15 @@ def render_svg(
     tz_label: str,
     theme: str,
     t: dict[str, str],
+    traffic: dict | None,
 ) -> str:
     if theme == "dark":
-        bg, border, title_c, sub_c, text_c, track_c = (
-            "#0d1117", "#30363d", "#e6edf3", "#8b949e", "#c9d1d9", "#21262d"
+        bg, border, title_c, sub_c, text_c, track_c, box_bg = (
+            "#0d1117", "#30363d", "#e6edf3", "#8b949e", "#c9d1d9", "#21262d", "#161b22"
         )
     else:
-        bg, border, title_c, sub_c, text_c, track_c = (
-            "#ffffff", "#d0d7de", "#1f2328", "#656d76", "#1f2328", "#eaeef2"
+        bg, border, title_c, sub_c, text_c, track_c, box_bg = (
+            "#ffffff", "#d0d7de", "#1f2328", "#656d76", "#1f2328", "#eaeef2", "#f6f8fa"
         )
 
     width = 560
@@ -363,9 +653,45 @@ def render_svg(
                 f'<text x="{x + col_w - 18:.1f}" y="{y:.1f}" fill="{sub_c}" font-size="13" text-anchor="end">{safe_pct}</text>'
             )
 
-    footer_y = legend_start_y + rows * row_h + 12
+    traffic_els = []
+    if traffic:
+        div_y = legend_start_y + rows * row_h + 4
+        traffic_els.append(
+            f'<line x1="{pad_x}" y1="{div_y}" x2="{width - pad_x}" y2="{div_y}" stroke="{border}" stroke-width="1" />'
+        )
+        metrics = [
+            (t["traffic_v14"], format_count(traffic["last_14d_views"])),
+            (t["traffic_vtotal"], format_count(traffic["total_views"])),
+        ]
+        if traffic["show_clones"]:
+            metrics.extend([
+                (t["traffic_c14"], format_count(traffic["last_14d_clones"])),
+                (t["traffic_ctotal"], format_count(traffic["total_clones"])),
+            ])
+        gap = 10
+        box_w = (bar_w - gap * (len(metrics) - 1)) / len(metrics)
+        box_y = div_y + 12
+        box_h = 46
+        for idx, (label, val) in enumerate(metrics):
+            bx = pad_x + idx * (box_w + gap)
+            cx = bx + box_w / 2
+            traffic_els.append(
+                f'<rect x="{bx:.1f}" y="{box_y}" width="{box_w:.1f}" height="{box_h}" rx="6" fill="{box_bg}" stroke="{border}" stroke-width="0.75" />'
+                f'<text x="{cx:.1f}" y="{box_y + 16}" fill="{sub_c}" font-size="10.5" text-anchor="middle">{html.escape(label, quote=True)}</text>'
+                f'<text x="{cx:.1f}" y="{box_y + 36}" fill="{title_c}" font-size="15" font-weight="700" text-anchor="middle">{html.escape(val, quote=True)}</text>'
+            )
+        footer_y = box_y + box_h + 22
+        footer_text = html.escape(
+            t["updated_with_traffic"].format(
+                ts=updated_at, tz=tz_label, since=traffic["tracking_since"]
+            ),
+            quote=True,
+        )
+    else:
+        footer_y = legend_start_y + rows * row_h + 12
+        footer_text = html.escape(t["updated"].format(ts=updated_at, tz=tz_label), quote=True)
+
     height = footer_y + 18
-    footer_text = html.escape(t["updated"].format(ts=updated_at, tz=tz_label), quote=True)
 
     return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="{title_text}">
   <defs>
@@ -383,6 +709,9 @@ def render_svg(
   <g font-family="{font_family}">
     {"".join(legend_els)}
   </g>
+  <g font-family="{font_family}">
+    {"".join(traffic_els)}
+  </g>
   <text x="{pad_x}" y="{footer_y}" fill="{sub_c}" font-size="11" font-family="{font_family}">{footer_text}</text>
 </svg>
 """
@@ -396,6 +725,7 @@ def build_markdown_section(
     tz_label: str,
     assets_rel: str,
     t: dict[str, str],
+    traffic: dict | None,
 ) -> str:
     prefix = assets_rel.strip("/")
     dark_src = f"./{prefix}/languages-dark.svg" if prefix else "./languages-dark.svg"
@@ -441,6 +771,19 @@ def build_markdown_section(
                 f"| {i} | {safe_lang} | {format_bytes(item['bytes'])} | {format_pct(item['pct'])} |"
             )
 
+    if traffic:
+        lines.extend([
+            "",
+            f"| {t['traffic_col_metric']} | {t['traffic_col_14d']} | {t['traffic_col_total'].format(since=traffic['tracking_since'])} |",
+            "| :--- | ---: | ---: |",
+            f"| {t['traffic_row_views']} | {format_count(traffic['last_14d_views'])} | {format_count(traffic['total_views'])} |",
+        ])
+        if traffic["show_clones"]:
+            lines.append(
+                f"| {t['traffic_row_clones']} | {format_count(traffic['last_14d_clones'])} | {format_count(traffic['total_clones'])} |"
+            )
+        lines.extend(["", f"> {t['traffic_note']}"])
+
     lines.extend([
         "",
         f"> {t['footnote'].format(total=format_bytes(total_bytes), ts=updated_at, tz=tz_label)}",
@@ -477,28 +820,65 @@ def main() -> None:
     readme_path = safe_workspace_path(README_RAW)
     assets_dir = safe_workspace_path(ASSETS_RAW)
     assets_rel = assets_dir.relative_to(Path.cwd().resolve()).as_posix()
+    traffic_history_path = (
+        safe_workspace_path(TRAFFIC_HISTORY_RAW)
+        if TRAFFIC_HISTORY_RAW
+        else (assets_dir / "traffic-history.json")
+    )
 
     tz = timezone(timedelta(hours=TZ_OFFSET))
     updated_at = datetime.now(tz).strftime("%Y-%m-%d %H:%M")
     tz_label = format_tz_label(TZ_OFFSET)
 
-    viewer_login, repos = fetch_viewer_repos(TOKEN)
+    viewer_login, repos = fetch_viewer_repos(TOKEN, include_private_repos=INCLUDE_PRIVATE)
     stats, total_bytes, counted_repos = aggregate_languages(repos)
+
+    traffic_summary: dict | None = None
+    if ENABLE_TRAFFIC:
+        can_reuse = (TRAFFIC_TOKEN == TOKEN) and (INCLUDE_PRIVATE or not TRAFFIC_INCLUDE_PRIVATE)
+        if can_reuse:
+            traffic_repos = repos
+        else:
+            try:
+                _, traffic_repos = fetch_viewer_repos(
+                    TRAFFIC_TOKEN, include_private_repos=TRAFFIC_INCLUDE_PRIVATE
+                )
+            except RuntimeError as e:
+                print(f"::warning::Traffic 儲存庫清單取得失敗：{e}")
+                traffic_repos = []
+
+        if traffic_repos:
+            traffic_summary = collect_traffic(
+                traffic_repos, TRAFFIC_TOKEN, traffic_history_path, updated_at
+            )
+        else:
+            traffic_summary = build_traffic_summary(load_traffic_history(traffic_history_path))
 
     assets_dir.mkdir(parents=True, exist_ok=True)
     for theme in ("light", "dark"):
         svg = render_svg(
-            stats, total_bytes, counted_repos, viewer_login, updated_at, tz_label, theme, t
+            stats,
+            total_bytes,
+            counted_repos,
+            viewer_login,
+            updated_at,
+            tz_label,
+            theme,
+            t,
+            traffic_summary,
         )
         (assets_dir / f"languages-{theme}.svg").write_text(svg, encoding="utf-8")
 
     section = build_markdown_section(
-        stats, total_bytes, counted_repos, updated_at, tz_label, assets_rel, t
+        stats, total_bytes, counted_repos, updated_at, tz_label, assets_rel, t, traffic_summary
     )
     update_readme(readme_path, section)
 
     # 刻意不輸出任何 repo 名稱或 private 數量，保護公開日誌隱私
-    print(f"完成：已更新語言統計（共 {len(stats)} 種語言，總計 {format_bytes(total_bytes)}）。")
+    msg = f"完成：已更新語言統計（共 {len(stats)} 種語言，總計 {format_bytes(total_bytes)}）。"
+    if traffic_summary:
+        msg += f" 流量：近 14 天瀏覽 {format_count(traffic_summary['last_14d_views'])}／累積 {format_count(traffic_summary['total_views'])}。"
+    print(msg)
 
 
 if __name__ == "__main__":
