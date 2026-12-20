@@ -56,11 +56,17 @@ I18N = {
         "other": "其他 ({n})",
         "empty": "尚無可統計的語言資料",
         "updated": "最後更新：{ts} ({tz})",
-        "updated_with_traffic": "最後更新：{ts} ({tz})・流量自 {since} 起累積",
+        "traffic_title": "{user} 儲存庫流量總覽",
+        "traffic_subtitle": "自 {since} 起累積・僅加總次數（不含不重複訪客）",
         "traffic_v14": "近 14 天瀏覽",
         "traffic_vtotal": "累積總瀏覽",
         "traffic_c14": "近 14 天 Clone",
         "traffic_ctotal": "累積 Clone",
+        "traffic_trend_views": "近 14 天瀏覽趨勢",
+        "traffic_trend_clones": "近 14 天 Clone 趨勢",
+        "traffic_peak": "峰值 {val}",
+        "traffic_img_alt": "儲存庫流量總覽統計",
+        "traffic_summary": "展開查看流量數據表與計算說明",
         "traffic_col_metric": "流量指標",
         "traffic_col_14d": "近 14 天",
         "traffic_col_total": "累積總計（自 {since} 起）",
@@ -84,11 +90,17 @@ I18N = {
         "other": "Others ({n})",
         "empty": "No language data available yet",
         "updated": "Last updated: {ts} ({tz})",
-        "updated_with_traffic": "Updated: {ts} ({tz}) • Traffic since {since}",
+        "traffic_title": "{user} Repository Traffic",
+        "traffic_subtitle": "Cumulative since {since} • Total counts only (no uniques)",
         "traffic_v14": "14d Views",
         "traffic_vtotal": "Total Views",
         "traffic_c14": "14d Clones",
         "traffic_ctotal": "Total Clones",
+        "traffic_trend_views": "14-Day Views Trend",
+        "traffic_trend_clones": "14-Day Clones Trend",
+        "traffic_peak": "Peak {val}",
+        "traffic_img_alt": "Repository traffic overview",
+        "traffic_summary": "View traffic data table & methodology",
         "traffic_col_metric": "Traffic Metric",
         "traffic_col_14d": "Last 14 Days",
         "traffic_col_total": "Cumulative (since {since})",
@@ -169,6 +181,17 @@ def format_count(n: int) -> str:
     return f"{max(0, int(n)):,}"
 
 
+def kpi_font_size(val_str: str, wide: bool = False) -> int:
+    n = len(val_str)
+    if wide:
+        return 24 if n <= 10 else 20
+    if n <= 6:
+        return 22
+    if n <= 8:
+        return 18
+    return 15
+
+
 def fetch_viewer_repos(token: str, include_private_repos: bool) -> tuple[str, list[dict]]:
     repos: list[dict] = []
     seen: set[str] = set()
@@ -199,7 +222,7 @@ def fetch_viewer_repos(token: str, include_private_repos: bool) -> tuple[str, li
             headers={
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
-                "User-Agent": "github-lang-stats-action/1.1",
+                "User-Agent": "github-lang-stats-action/1.2",
             },
             method="POST",
         )
@@ -250,7 +273,7 @@ def rest_get(path: str, token: str) -> tuple[int, object | None, dict[str, str]]
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {token}",
             "X-GitHub-Api-Version": API_VERSION,
-            "User-Agent": "github-lang-stats-action/1.1",
+            "User-Agent": "github-lang-stats-action/1.2",
         },
         method="GET",
     )
@@ -278,14 +301,20 @@ def load_traffic_history(history_path: Path) -> dict:
 
 
 def build_traffic_summary(history: dict) -> dict | None:
-    daily_views = history.get("daily_views")
-    daily_clones = history.get("daily_clones")
-    if not isinstance(daily_views, dict) and not isinstance(daily_clones, dict):
+    daily_views_raw = history.get("daily_views")
+    daily_clones_raw = history.get("daily_clones")
+    if not isinstance(daily_views_raw, dict) and not isinstance(daily_clones_raw, dict):
         return None
-    dv = daily_views if isinstance(daily_views, dict) else {}
-    dc = daily_clones if isinstance(daily_clones, dict) else {}
-    total_views = sum(max(0, int(v)) for v in dv.values())
-    total_clones = sum(max(0, int(v)) for v in dc.values())
+    dv = (
+        {str(k): max(0, int(v)) for k, v in daily_views_raw.items() if DATE_RE.match(str(k))}
+        if isinstance(daily_views_raw, dict)
+        else {}
+    )
+    dc = (
+        {str(k): max(0, int(v)) for k, v in daily_clones_raw.items() if DATE_RE.match(str(k))}
+        if isinstance(daily_clones_raw, dict)
+        else {}
+    )
     all_dates = sorted(set(dv.keys()) | set(dc.keys()))
     since = str(history.get("tracking_since") or (all_dates[0] if all_dates else ""))
     if not since:
@@ -293,10 +322,12 @@ def build_traffic_summary(history: dict) -> dict | None:
     return {
         "tracking_since": since,
         "last_14d_views": max(0, int(history.get("last_14d_views") or 0)),
-        "total_views": total_views,
+        "total_views": sum(dv.values()),
         "last_14d_clones": max(0, int(history.get("last_14d_clones") or 0)),
-        "total_clones": total_clones,
+        "total_clones": sum(dc.values()),
         "show_clones": TRAFFIC_SHOW_CLONES,
+        "daily_views": dv,
+        "daily_clones": dc,
     }
 
 
@@ -560,7 +591,7 @@ def format_pct(pct: float) -> str:
     return f"{pct:.2f}%"
 
 
-def render_svg(
+def render_languages_svg(
     stats: list[dict],
     total_bytes: int,
     counted_repos: int,
@@ -569,15 +600,14 @@ def render_svg(
     tz_label: str,
     theme: str,
     t: dict[str, str],
-    traffic: dict | None,
 ) -> str:
     if theme == "dark":
-        bg, border, title_c, sub_c, text_c, track_c, box_bg = (
-            "#0d1117", "#30363d", "#e6edf3", "#8b949e", "#c9d1d9", "#21262d", "#161b22"
+        bg, border, title_c, sub_c, text_c, track_c = (
+            "#0d1117", "#30363d", "#e6edf3", "#8b949e", "#c9d1d9", "#21262d"
         )
     else:
-        bg, border, title_c, sub_c, text_c, track_c, box_bg = (
-            "#ffffff", "#d0d7de", "#1f2328", "#656d76", "#1f2328", "#eaeef2", "#f6f8fa"
+        bg, border, title_c, sub_c, text_c, track_c = (
+            "#ffffff", "#d0d7de", "#1f2328", "#656d76", "#1f2328", "#eaeef2"
         )
 
     width = 560
@@ -653,45 +683,9 @@ def render_svg(
                 f'<text x="{x + col_w - 18:.1f}" y="{y:.1f}" fill="{sub_c}" font-size="13" text-anchor="end">{safe_pct}</text>'
             )
 
-    traffic_els = []
-    if traffic:
-        div_y = legend_start_y + rows * row_h + 4
-        traffic_els.append(
-            f'<line x1="{pad_x}" y1="{div_y}" x2="{width - pad_x}" y2="{div_y}" stroke="{border}" stroke-width="1" />'
-        )
-        metrics = [
-            (t["traffic_v14"], format_count(traffic["last_14d_views"])),
-            (t["traffic_vtotal"], format_count(traffic["total_views"])),
-        ]
-        if traffic["show_clones"]:
-            metrics.extend([
-                (t["traffic_c14"], format_count(traffic["last_14d_clones"])),
-                (t["traffic_ctotal"], format_count(traffic["total_clones"])),
-            ])
-        gap = 10
-        box_w = (bar_w - gap * (len(metrics) - 1)) / len(metrics)
-        box_y = div_y + 12
-        box_h = 46
-        for idx, (label, val) in enumerate(metrics):
-            bx = pad_x + idx * (box_w + gap)
-            cx = bx + box_w / 2
-            traffic_els.append(
-                f'<rect x="{bx:.1f}" y="{box_y}" width="{box_w:.1f}" height="{box_h}" rx="6" fill="{box_bg}" stroke="{border}" stroke-width="0.75" />'
-                f'<text x="{cx:.1f}" y="{box_y + 16}" fill="{sub_c}" font-size="10.5" text-anchor="middle">{html.escape(label, quote=True)}</text>'
-                f'<text x="{cx:.1f}" y="{box_y + 36}" fill="{title_c}" font-size="15" font-weight="700" text-anchor="middle">{html.escape(val, quote=True)}</text>'
-            )
-        footer_y = box_y + box_h + 22
-        footer_text = html.escape(
-            t["updated_with_traffic"].format(
-                ts=updated_at, tz=tz_label, since=traffic["tracking_since"]
-            ),
-            quote=True,
-        )
-    else:
-        footer_y = legend_start_y + rows * row_h + 12
-        footer_text = html.escape(t["updated"].format(ts=updated_at, tz=tz_label), quote=True)
-
+    footer_y = legend_start_y + rows * row_h + 12
     height = footer_y + 18
+    footer_text = html.escape(t["updated"].format(ts=updated_at, tz=tz_label), quote=True)
 
     return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="{title_text}">
   <defs>
@@ -709,8 +703,175 @@ def render_svg(
   <g font-family="{font_family}">
     {"".join(legend_els)}
   </g>
+  <text x="{pad_x}" y="{footer_y}" fill="{sub_c}" font-size="11" font-family="{font_family}">{footer_text}</text>
+</svg>
+"""
+
+
+def render_mini_bar_chart(
+    x: float,
+    top_y: float,
+    chart_w: float,
+    chart_h: float,
+    title: str,
+    days: list[str],
+    series: dict[str, int],
+    accent: str,
+    track_c: str,
+    text_c: str,
+    sub_c: str,
+    border: str,
+    peak_label: str,
+) -> str:
+    values = [max(0, int(series.get(d, 0))) for d in days]
+    max_val = max(values) if values else 0
+    n = max(1, len(days))
+    slot_w = chart_w / n
+    bar_inner_w = max(4.0, slot_w * 0.64)
+    base_y = top_y + chart_h
+
+    parts = [
+        f'<circle cx="{x + 4:.1f}" cy="{top_y - 16:.1f}" r="3.5" fill="{accent}" />',
+        f'<text x="{x + 12:.1f}" y="{top_y - 12:.1f}" fill="{text_c}" font-size="11.5" font-weight="600">{html.escape(title, quote=True)}</text>',
+        f'<text x="{x + chart_w:.1f}" y="{top_y - 12:.1f}" fill="{sub_c}" font-size="10.5" text-anchor="end">{html.escape(peak_label.format(val=format_count(max_val)), quote=True)}</text>',
+        f'<line x1="{x:.1f}" y1="{base_y:.1f}" x2="{x + chart_w:.1f}" y2="{base_y:.1f}" stroke="{border}" stroke-width="1" />',
+    ]
+
+    for i, (day, val) in enumerate(zip(days, values)):
+        bx = x + i * slot_w + (slot_w - bar_inner_w) / 2
+        if max_val > 0 and val > 0:
+            bh = max(4.0, (val / max_val) * (chart_h - 4))
+            fill = accent
+            opacity = f"{0.45 + 0.55 * (val / max_val):.2f}"
+        else:
+            bh = 2.0
+            fill = track_c
+            opacity = "1"
+        by = base_y - bh
+        tooltip = html.escape(f"{day}: {format_count(val)}", quote=True)
+        parts.append(
+            f'<rect x="{bx:.2f}" y="{by:.2f}" width="{bar_inner_w:.2f}" height="{bh:.2f}" '
+            f'rx="2" fill="{fill}" fill-opacity="{opacity}"><title>{tooltip}</title></rect>'
+        )
+
+    if days:
+        start_lbl = f"{days[0][5:7]}/{days[0][8:10]}"
+        end_lbl = f"{days[-1][5:7]}/{days[-1][8:10]}"
+        parts.append(
+            f'<text x="{x:.1f}" y="{base_y + 15:.1f}" fill="{sub_c}" font-size="10">{start_lbl}</text>'
+            f'<text x="{x + chart_w:.1f}" y="{base_y + 15:.1f}" fill="{sub_c}" font-size="10" text-anchor="end">{end_lbl}</text>'
+        )
+    return "".join(parts)
+
+
+def render_traffic_svg(
+    traffic: dict,
+    username: str,
+    updated_at: str,
+    tz_label: str,
+    theme: str,
+    t: dict[str, str],
+) -> str:
+    if theme == "dark":
+        bg, border, title_c, sub_c, text_c, track_c, box_bg, views_c, clones_c = (
+            "#0d1117", "#30363d", "#e6edf3", "#8b949e", "#c9d1d9",
+            "#21262d", "#161b22", "#58a6ff", "#3fb950",
+        )
+    else:
+        bg, border, title_c, sub_c, text_c, track_c, box_bg, views_c, clones_c = (
+            "#ffffff", "#d0d7de", "#1f2328", "#656d76", "#1f2328",
+            "#eaeef2", "#f6f8fa", "#0969da", "#1a7f37",
+        )
+
+    width = 560
+    height = 272
+    pad_x = 24
+    inner_w = width - pad_x * 2
+    font_family = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans TC', 'Microsoft JhengHei', sans-serif"
+
+    title_text = html.escape(t["traffic_title"].format(user=username), quote=True)
+    sub_text = html.escape(t["traffic_subtitle"].format(since=traffic["tracking_since"]), quote=True)
+
+    # KPI 方塊（藍：瀏覽量／綠：Clone）
+    metrics = [
+        (t["traffic_v14"], format_count(traffic["last_14d_views"]), views_c),
+        (t["traffic_vtotal"], format_count(traffic["total_views"]), views_c),
+    ]
+    if traffic["show_clones"]:
+        metrics.extend([
+            (t["traffic_c14"], format_count(traffic["last_14d_clones"]), clones_c),
+            (t["traffic_ctotal"], format_count(traffic["total_clones"]), clones_c),
+        ])
+
+    wide = not traffic["show_clones"]
+    gap = 10
+    box_w = (inner_w - gap * (len(metrics) - 1)) / len(metrics)
+    box_y = 68
+    box_h = 68
+    kpi_els = []
+    for idx, (label, val, accent) in enumerate(metrics):
+        bx = pad_x + idx * (box_w + gap)
+        cx = bx + box_w / 2
+        fsize = kpi_font_size(val, wide=wide)
+        kpi_els.append(
+            f'<rect x="{bx:.1f}" y="{box_y}" width="{box_w:.1f}" height="{box_h}" rx="8" fill="{box_bg}" stroke="{border}" stroke-width="1" />'
+            f'<rect x="{bx + 14:.1f}" y="{box_y}" width="{box_w - 28:.1f}" height="3" rx="1.5" fill="{accent}" />'
+            f'<text x="{cx:.1f}" y="{box_y + 25}" fill="{sub_c}" font-size="11.5" font-weight="500" text-anchor="middle">{html.escape(label, quote=True)}</text>'
+            f'<text x="{cx:.1f}" y="{box_y + 54}" fill="{accent}" font-size="{fsize}" font-weight="700" text-anchor="middle">{html.escape(val, quote=True)}</text>'
+        )
+
+    # 近 14 天每日趨勢長條圖（以資料中最新日期往回推 14 天）
+    dv = traffic.get("daily_views") or {}
+    dc = traffic.get("daily_clones") or {}
+    all_days = sorted(d for d in (set(dv.keys()) | set(dc.keys())) if DATE_RE.match(str(d)))
+    end_dt = (
+        datetime.strptime(all_days[-1], "%Y-%m-%d").date()
+        if all_days
+        else datetime.now(timezone.utc).date()
+    )
+    recent_days = [(end_dt - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(13, -1, -1)]
+
+    chart_top_y = 172
+    chart_h = 46
+    if traffic["show_clones"]:
+        chart_gap = 18
+        cw = (inner_w - chart_gap) / 2
+        charts_svg = (
+            render_mini_bar_chart(
+                pad_x, chart_top_y, cw, chart_h,
+                t["traffic_trend_views"], recent_days, dv,
+                views_c, track_c, text_c, sub_c, border, t["traffic_peak"],
+            )
+            + render_mini_bar_chart(
+                pad_x + cw + chart_gap, chart_top_y, cw, chart_h,
+                t["traffic_trend_clones"], recent_days, dc,
+                clones_c, track_c, text_c, sub_c, border, t["traffic_peak"],
+            )
+        )
+    else:
+        charts_svg = render_mini_bar_chart(
+            pad_x, chart_top_y, inner_w, chart_h,
+            t["traffic_trend_views"], recent_days, dv,
+            views_c, track_c, text_c, sub_c, border, t["traffic_peak"],
+        )
+
+    footer_y = 254
+    footer_text = html.escape(t["updated"].format(ts=updated_at, tz=tz_label), quote=True)
+
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="{title_text}">
+  <rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="12" fill="{bg}" stroke="{border}" />
+  <g>
+    <rect x="{pad_x}" y="25" width="4" height="8" rx="1" fill="{views_c}" />
+    <rect x="{pad_x + 6}" y="19" width="4" height="14" rx="1" fill="{clones_c}" />
+    <rect x="{pad_x + 12}" y="22" width="4" height="11" rx="1" fill="{views_c}" fill-opacity="0.7" />
+  </g>
+  <text x="{pad_x + 24}" y="32" fill="{title_c}" font-size="16" font-weight="700" font-family="{font_family}">{title_text}</text>
+  <text x="{pad_x}" y="52" fill="{sub_c}" font-size="12" font-family="{font_family}">{sub_text}</text>
   <g font-family="{font_family}">
-    {"".join(traffic_els)}
+    {"".join(kpi_els)}
+  </g>
+  <g font-family="{font_family}">
+    {charts_svg}
   </g>
   <text x="{pad_x}" y="{footer_y}" fill="{sub_c}" font-size="11" font-family="{font_family}">{footer_text}</text>
 </svg>
@@ -728,8 +889,27 @@ def build_markdown_section(
     traffic: dict | None,
 ) -> str:
     prefix = assets_rel.strip("/")
-    dark_src = f"./{prefix}/languages-dark.svg" if prefix else "./languages-dark.svg"
-    light_src = f"./{prefix}/languages-light.svg" if prefix else "./languages-light.svg"
+    lang_dark_src = f"./{prefix}/languages-dark.svg" if prefix else "./languages-dark.svg"
+    lang_light_src = f"./{prefix}/languages-light.svg" if prefix else "./languages-light.svg"
+
+    lines = [
+        START_MARKER,
+        "<picture>",
+        f'  <source media="(prefers-color-scheme: dark)" srcset="{lang_dark_src}" />',
+        f'  <img alt="{t["img_alt"]}" src="{lang_light_src}" />',
+        "</picture>",
+    ]
+
+    if traffic:
+        traf_dark_src = f"./{prefix}/traffic-dark.svg" if prefix else "./traffic-dark.svg"
+        traf_light_src = f"./{prefix}/traffic-light.svg" if prefix else "./traffic-light.svg"
+        lines.extend([
+            "",
+            "<picture>",
+            f'  <source media="(prefers-color-scheme: dark)" srcset="{traf_dark_src}" />',
+            f'  <img alt="{t["traffic_img_alt"]}" src="{traf_light_src}" />',
+            "</picture>",
+        ])
 
     summary_text = (
         t["summary_with_count"].format(langs=len(stats), repos=counted_repos)
@@ -737,17 +917,12 @@ def build_markdown_section(
         else t["summary_no_count"].format(langs=len(stats))
     )
 
-    lines = [
-        START_MARKER,
-        "<picture>",
-        f'  <source media="(prefers-color-scheme: dark)" srcset="{dark_src}" />',
-        f'  <img alt="{t["img_alt"]}" src="{light_src}" />',
-        "</picture>",
+    lines.extend([
         "",
         "<details>",
         f"<summary>{summary_text}</summary>",
         "",
-    ]
+    ])
 
     if SHOW_REPO_COUNT:
         lines.extend([
@@ -771,8 +946,17 @@ def build_markdown_section(
                 f"| {i} | {safe_lang} | {format_bytes(item['bytes'])} | {format_pct(item['pct'])} |"
             )
 
+    lines.extend([
+        "",
+        f"> {t['footnote'].format(total=format_bytes(total_bytes), ts=updated_at, tz=tz_label)}",
+        "</details>",
+    ])
+
     if traffic:
         lines.extend([
+            "",
+            "<details>",
+            f"<summary>{t['traffic_summary']}</summary>",
             "",
             f"| {t['traffic_col_metric']} | {t['traffic_col_14d']} | {t['traffic_col_total'].format(since=traffic['tracking_since'])} |",
             "| :--- | ---: | ---: |",
@@ -782,14 +966,13 @@ def build_markdown_section(
             lines.append(
                 f"| {t['traffic_row_clones']} | {format_count(traffic['last_14d_clones'])} | {format_count(traffic['total_clones'])} |"
             )
-        lines.extend(["", f"> {t['traffic_note']}"])
+        lines.extend([
+            "",
+            f"> {t['traffic_note']}",
+            "</details>",
+        ])
 
-    lines.extend([
-        "",
-        f"> {t['footnote'].format(total=format_bytes(total_bytes), ts=updated_at, tz=tz_label)}",
-        "</details>",
-        END_MARKER,
-    ])
+    lines.append(END_MARKER)
     return "\n".join(lines)
 
 
@@ -856,18 +1039,16 @@ def main() -> None:
 
     assets_dir.mkdir(parents=True, exist_ok=True)
     for theme in ("light", "dark"):
-        svg = render_svg(
-            stats,
-            total_bytes,
-            counted_repos,
-            viewer_login,
-            updated_at,
-            tz_label,
-            theme,
-            t,
-            traffic_summary,
+        lang_svg = render_languages_svg(
+            stats, total_bytes, counted_repos, viewer_login, updated_at, tz_label, theme, t
         )
-        (assets_dir / f"languages-{theme}.svg").write_text(svg, encoding="utf-8")
+        (assets_dir / f"languages-{theme}.svg").write_text(lang_svg, encoding="utf-8")
+
+        if traffic_summary:
+            traf_svg = render_traffic_svg(
+                traffic_summary, viewer_login, updated_at, tz_label, theme, t
+            )
+            (assets_dir / f"traffic-{theme}.svg").write_text(traf_svg, encoding="utf-8")
 
     section = build_markdown_section(
         stats, total_bytes, counted_repos, updated_at, tz_label, assets_rel, t, traffic_summary
