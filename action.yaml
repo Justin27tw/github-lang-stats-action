@@ -1,0 +1,81 @@
+name: GitHub Total Languages Stats
+description: Aggregate languages across all owned public & private repositories into SVG cards and a README table.
+author: Justin27tw
+
+branding:
+  icon: bar-chart-2
+  color: blue
+
+inputs:
+  gh_token:
+    description: "Personal Access Token (Fine-grained recommended) for reading public and private repositories."
+    required: true
+  include_private:
+    description: "Include private repositories in the aggregated total."
+    required: false
+    default: "true"
+  include_forks:
+    description: "Include forked repositories."
+    required: false
+    default: "false"
+  include_archived:
+    description: "Include archived repositories."
+    required: false
+    default: "true"
+  include_collaborator:
+    description: "Include collaborator and organization repositories visible to the token."
+    required: false
+    default: "false"
+  show_repo_count:
+    description: "Display total repository count in SVG and table. Set false for extra privacy."
+    required: false
+    default: "true"
+  exclude_repos:
+    description: "Comma-separated repository names (repo or owner/repo) to exclude."
+    required: false
+    default: ""
+  ui_lang:
+    description: "Display language: zh-TW or en."
+    required: false
+    default: "zh-TW"
+  timezone_offset:
+    description: "UTC offset hours (e.g. 8 for UTC+8, 0 for UTC)."
+    required: false
+    default: "8"
+  top_limit:
+    description: "Number of top languages shown individually on the SVG card (1-20)."
+    required: false
+    default: "9"
+  readme_path:
+    description: "Target README path inside the user's repository."
+    required: false
+    default: "README.md"
+  assets_dir:
+    description: "Output directory for generated light/dark SVG cards."
+    required: false
+    default: "assets"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Run language stats aggregator
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.gh_token }}
+        INCLUDE_PRIVATE: ${{ inputs.include_private }}
+        INCLUDE_FORKS: ${{ inputs.include_forks }}
+        INCLUDE_ARCHIVED: ${{ inputs.include_archived }}
+        INCLUDE_COLLABORATOR: ${{ inputs.include_collaborator }}
+        SHOW_REPO_COUNT: ${{ inputs.show_repo_count }}
+        EXCLUDE_REPOS: ${{ inputs.exclude_repos }}
+        UI_LANG: ${{ inputs.ui_lang }}
+        TIMEZONE_OFFSET: ${{ inputs.timezone_offset }}
+        TOP_LIMIT: ${{ inputs.top_limit }}
+        README_PATH: ${{ inputs.readme_path }}
+        ASSETS_DIR: ${{ inputs.assets_dir }}
+      run: python "${{ github.action_path }}/scripts/update_lang_stats.py"
